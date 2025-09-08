@@ -1,0 +1,21 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environment
+venv/
+.env
+
+# Logs
+*.log
+procmon.log
+
+# pytest cache
+.pytest_cache/
+
+# macOS system files
+.DS_Store
+
+# Git itself
+.git/

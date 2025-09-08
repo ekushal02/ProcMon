@@ -1,0 +1,5 @@
+psutil>=5.9.0
+PyYAML>=6.0
+requests>=2.31.0
+rich>=13.5.0
+notify2; platform_system=="Linux"

@@ -1,0 +1,35 @@
+# ProcMon Configuration
+
+# CPU / Memory thresholds
+cpu_threshold_percent: 50.0      # Processes using more than this % CPU are flagged
+mem_threshold_percent: 20.0      # Processes using more than this % memory are flagged
+
+# Monitoring
+poll_interval_seconds: 5         # How often to check processes
+restrict_to_current_user: true   # Only monitor processes owned by current user
+
+# Whitelist processes that should never be killed
+whitelist_process_names:
+  - "code"       # VS Code
+  - "chrome"     # Google Chrome
+  - "explorer"   # Windows File Explorer (if on Windows)
+  - "system"     # any system-critical process
+
+# Logging
+log_file: "procmon.log"          # Path to log file
+log_level: "INFO"                # DEBUG, INFO, WARNING, ERROR
+
+# Notifications
+notify_console: true             # Always prints to console
+notify_desktop: false            # Desktop notifications (Linux/Windows)
+notify_slack: false              # Enable Slack notifications
+slack_webhook_url: ""            # PUT your Slack webhook URL here
+notify_email: false              # Enable email notifications
+email:
+  from: "you@example.com"
+  to:
+    - "recipient@example.com"
+  smtp_server: "smtp.example.com"
+  smtp_port: 587
+  username: "you@example.com"
+  password: "yourpassword"       # CAUTION: Use environment variables for production!

@@ -1,0 +1,555 @@
+./procmon/monitor.py
+\n-----\n
+import time
+import psutil
+import logging
+from .utils import safe_proc_info, is_essential_process
+
+logger = logging.getLogger(__name__)
+
+class ProcessMonitor:
+    """Monitor processes and send alerts for high resource usage."""
+
+    def __init__(self, cfg, notifier):
+        self.cfg = cfg
+        self.notifier = notifier
+        self.interval = cfg.get("poll_interval_seconds", 5)
+        self.cpu_threshold = cfg.get("cpu_threshold_percent", 50.0)
+        self.mem_threshold = cfg.get("mem_threshold_percent", 20.0)
+        self.restrict_user = cfg.get("restrict_to_current_user", True)
+
+    def _initialize_counters(self):
+        """Initialize CPU percent counters for all processes."""
+        for p in psutil.process_iter(attrs=[]):
+            try:
+                p.cpu_percent(interval=None)
+            except Exception:
+                pass
+
+    def sample(self):
+        """Return list of process info snapshots."""
+        results = []
+        for p in psutil.process_iter(attrs=[]):
+            info = safe_proc_info(p)
+            if info:
+                results.append(info)
+        return results
+
+    def run_forever(self):
+        """Start monitoring loop indefinitely."""
+        logger.info("Starting ProcessMonitor (interval=%ss)", self.interval)
+        self._initialize_counters()
+        while True:
+            time.sleep(self.interval)
+            procs = self.sample()
+            for info in procs:
+                if self.restrict_user:
+                    try:
+                        if info["username"] != psutil.Process().username():
+                            continue
+                    except Exception:
+                        pass
+                if info["cpu_percent"] >= self.cpu_threshold or info["memory_percent"] >= self.mem_threshold:
+                    if is_essential_process(info, self.cfg):
+                        logger.debug("Essential process skipped: %s", info)
+                        continue
+                    title = f"High resource usage: {info['name']} (pid={info['pid']})"
+                    body = f"CPU={info['cpu_percent']:.1f}% MEM={info['memory_percent']:.1f}% user={info['username']}"
+                    self.notifier.notify(title, body)
+./procmon/notifier.py
+\n-----\n
+import logging
+import requests
+import smtplib
+from email.message import EmailMessage
+
+try:
+    import notify2
+except Exception:
+    notify2 = None
+
+logger = logging.getLogger(__name__)
+
+class Notifier:
+    """Handles console, Slack, email, and desktop notifications."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        # Slack
+        self.slack_url = cfg.get("slack_webhook_url") if cfg.get("notify_slack") else None
+        # Email
+        self.email_cfg = cfg.get("email") if cfg.get("notify_email") else None
+        # Desktop notifications
+        if notify2 and cfg.get("notify_desktop", False):
+            try:
+                notify2.init("procmon")
+            except Exception:
+                pass
+
+    def notify(self, title, body):
+        """Send notifications via all enabled channels."""
+        if self.cfg.get("notify_console", True):
+            logger.info("%s - %s", title, body)
+            print(f"[ALERT] {title}: {body}")
+        if self.slack_url:
+            self._notify_slack(title, body)
+        if self.email_cfg:
+            self._notify_email(title, body)
+        if notify2 and self.cfg.get("notify_desktop", False):
+            try:
+                n = notify2.Notification(title, body)
+                n.show()
+            except Exception:
+                logger.exception("desktop notify failed")
+
+    def _notify_slack(self, title, body):
+        try:
+            payload = {"text": f"*{title}*\n{body}"}
+            requests.post(self.slack_url, json=payload, timeout=5)
+        except Exception:
+            logger.exception("Slack notify failed")
+
+    def _notify_email(self, title, body):
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = title
+            msg["From"] = self.email_cfg.get("from")
+            msg["To"] = ", ".join(self.email_cfg.get("to", []))
+            msg.set_content(body)
+            server = smtplib.SMTP(self.email_cfg.get("smtp_server"), self.email_cfg.get("smtp_port"))
+            server.starttls()
+            server.login(self.email_cfg.get("username"), self.email_cfg.get("password"))
+            server.send_message(msg)
+            server.quit()
+        except Exception:
+            logger.exception("Email notify failed")
+./procmon/__init__.py
+\n-----\n
+# procmon/__init__.py
+# Package initializer for procmon
+./procmon/utils.py
+\n-----\n
+import psutil
+import os
+import logging
+
+logger = logging.getLogger(__name__)
+
+def current_user():
+    """Return current system user."""
+    try:
+        return os.getlogin()
+    except Exception:
+        return psutil.Process().username()
+
+def safe_proc_info(proc):
+    """
+    Return a dictionary of process info.
+    Handles dead processes and access errors safely.
+    """
+    try:
+        return {
+            "pid": proc.pid,
+            "name": proc.name(),
+            "username": proc.username(),
+            "cpu_percent": proc.cpu_percent(interval=None),
+            "memory_percent": proc.memory_percent(),
+            "status": proc.status(),
+            "create_time": proc.create_time()
+        }
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return None
+
+def is_essential_process(proc_info, cfg):
+    """
+    Determine if process is essential and should be skipped.
+    - PID 1 (system init)
+    - Whitelisted names in config
+    """
+    if proc_info is None:
+        return True
+    pid = proc_info["pid"]
+    name = proc_info["name"]
+    whitelist = cfg.get("whitelist_process_names", [])
+    if pid == 1 or name in whitelist:
+        return True
+    return False
+
+def log_and_print(msg, level="info"):
+    """Log and print simultaneously."""
+    f = getattr(logging, level, logging.info)
+    f(msg)
+    print(msg)
+./procmon/interactive.py
+\n-----\n
+"""
+Interactive CLI dashboard using Rich.
+Shows live process table and highlights high CPU/memory usage.
+"""
+import time
+import psutil
+from rich.live import Live
+from rich.table import Table
+from rich.console import Console
+from procmon.utils import safe_proc_info
+from procmon.reclaimer import Reclaimer
+
+console = Console()
+
+class InteractiveDashboard:
+    """Real-time CLI dashboard for top processes."""
+
+    def __init__(self, cfg, notifier):
+        self.cfg = cfg
+        self.notifier = notifier
+        self.reclaimer = Reclaimer(cfg, notifier)
+        self.refresh_interval = cfg.get("poll_interval_seconds", 2)
+
+    def get_top_processes(self, limit=10):
+        """Return top N processes sorted by CPU usage."""
+        procs = []
+        for p in psutil.process_iter(attrs=[]):
+            info = safe_proc_info(p)
+            if info:
+                procs.append(info)
+        procs.sort(key=lambda x: x["cpu_percent"], reverse=True)
+        return procs[:limit]
+
+    def render_table(self):
+        """Render process table with color highlights."""
+        table = Table(title="Top Processes")
+        table.add_column("PID", justify="right")
+        table.add_column("Name")
+        table.add_column("CPU %", justify="right")
+        table.add_column("MEM %", justify="right")
+        table.add_column("User")
+        table.add_column("Status")
+        for p in self.get_top_processes():
+            cpu_color = "red" if p["cpu_percent"] >= self.cfg.get("cpu_threshold_percent", 50) else "green"
+            mem_color = "red" if p["memory_percent"] >= self.cfg.get("mem_threshold_percent", 20) else "green"
+            table.add_row(
+                str(p["pid"]),
+                p["name"],
+                f"[{cpu_color}]{p['cpu_percent']:.1f}[/{cpu_color}]",
+                f"[{mem_color}]{p['memory_percent']:.1f}[/{mem_color}]",
+                p["username"],
+                p["status"]
+            )
+        return table
+
+    def run(self):
+        """Run the live dashboard."""
+        with Live(console=console, refresh_per_second=1) as live:
+            while True:
+                table = self.render_table()
+                live.update(table)
+                time.sleep(self.refresh_interval)
+./procmon/reclaimer.py
+\n-----\n
+import time
+import psutil
+import logging
+from .utils import safe_proc_info, is_essential_process
+
+logger = logging.getLogger(__name__)
+
+class Reclaimer:
+    """Terminate heavy processes based on thresholds."""
+
+    def __init__(self, cfg, notifier):
+        self.cfg = cfg
+        self.notifier = notifier
+        self.interval = cfg.get("poll_interval_seconds", 5)
+        self.cpu_threshold = cfg.get("cpu_threshold_percent", 50.0)
+        self.mem_threshold = cfg.get("mem_threshold_percent", 20.0)
+        self.grace = cfg.get("grace_period_seconds", 5)
+        self.restrict_user = cfg.get("restrict_to_current_user", True)
+        self.allow_system = cfg.get("allow_system", False)
+
+    def candidates(self):
+        """Return processes eligible for remediation."""
+        cands = []
+        for p in psutil.process_iter(attrs=[]):
+            info = safe_proc_info(p)
+            if info is None:
+                continue
+            if self.restrict_user:
+                try:
+                    if info["username"] != psutil.Process().username():
+                        continue
+                except Exception:
+                    pass
+            if is_essential_process(info, self.cfg) and not self.allow_system:
+                continue
+            if info["cpu_percent"] >= self.cpu_threshold or info["memory_percent"] >= self.mem_threshold:
+                cands.append(info)
+        return cands
+
+    def remediate(self, proc_info, dry_run=True):
+        """Terminate a single process, respecting dry-run flag."""
+        pid = proc_info["pid"]
+        name = proc_info["name"]
+        title = f"Reclaimer action for {name} (pid={pid})"
+        body = f"Attempting SIGTERM -> SIGKILL if needed. CPU={proc_info['cpu_percent']:.1f} MEM={proc_info['memory_percent']:.1f}"
+        self.notifier.notify(title, body)
+        if dry_run:
+            logger.info("Dry-run: would terminate pid %s (%s)", pid, name)
+            return False
+        try:
+            p = psutil.Process(pid)
+            p.terminate()
+            try:
+                p.wait(timeout=self.grace)
+                logger.info("Process %s (pid=%s) terminated", name, pid)
+                return True
+            except psutil.TimeoutExpired:
+                logger.warning("SIGTERM timed out; sending SIGKILL to pid %s", pid)
+                p.kill()
+                p.wait(timeout=5)
+                logger.info("Process %s (pid=%s) killed", name, pid)
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied) as e:
+            logger.exception("Failed to remediate pid %s: %s", pid, e)
+            return False
+
+    def run_once(self, dry_run=True):
+        """Run a single scan and remediation."""
+        cands = self.candidates()
+        logger.info("Found %d candidates", len(cands))
+        acted = 0
+        for pr in cands:
+            if self.remediate(pr, dry_run=dry_run):
+                acted += 1
+        logger.info("Remediation finished. acted=%d", acted)
+        return acted
+
+    def run_forever(self, dry_run=True):
+        """Continuously scan and remediate heavy processes."""
+        logger.info("Starting Reclaimer (interval=%ss) dry_run=%s", self.interval, dry_run)
+        # Initialize CPU counters
+        for p in psutil.process_iter():
+            try:
+                p.cpu_percent(interval=None)
+            except Exception:
+                pass
+        while True:
+            time.sleep(self.interval)
+            self.run_once(dry_run=dry_run)
+./simulate.py
+\n-----\n
+"""
+Utility to spawn CPU / memory load for demoing procmon.
+"""
+import argparse
+import time
+import multiprocessing
+import threading
+
+def mem_worker(mb, duration):
+    arr = []
+    try:
+        block = bytearray(1024 * 1024)  # 1MB block
+        for _ in range(mb):
+            arr.append(block[:])
+        time.sleep(duration)
+    except Exception:
+        time.sleep(duration)
+
+def busy_cpu(duration):
+    end = time.time() + duration
+    while time.time() < end:
+        x = 0
+        for i in range(1000):
+            x += i*i
+
+def mem_cpu_eater(mem_mb=200, cpu_workers=0, duration=60):
+    workers = []
+    for _ in range(max(1, cpu_workers)):
+        t = threading.Thread(target=busy_cpu, args=(duration,), daemon=True)
+        t.start()
+        workers.append(t)
+    p = multiprocessing.Process(target=mem_worker, args=(mem_mb, duration))
+    p.start()
+    p.join()
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mem", type=int, default=200)
+    parser.add_argument("--cpu-workers", type=int, default=0)
+    parser.add_argument("--duration", type=int, default=60)
+    args = parser.parse_args()
+    mem_cpu_eater(args.mem, args.cpu_workers, args.duration)
+./tests/test_reclaimer.py
+\n-----\n
+import pytest
+from types import SimpleNamespace
+from procmon.reclaimer import Reclaimer
+from procmon.notifier import Notifier
+
+class DummyNotifier:
+    def __init__(self):
+        self.events = []
+    def notify(self, title, body):
+        self.events.append((title, body))
+
+def make_proc(pid, name, username, cpu, mem):
+    return {"pid": pid, "name": name, "username": username, "cpu_percent": cpu, "memory_percent": mem, "status": "running"}
+
+def test_candidate_selection(monkeypatch):
+    cfg = {
+        "poll_interval_seconds": 1,
+        "cpu_threshold_percent": 10.0,
+        "mem_threshold_percent": 5.0,
+        "restrict_to_current_user": True,
+        "whitelist_process_names": ["keepme"],
+    }
+    notifier = DummyNotifier()
+    re = Reclaimer(cfg, notifier)
+
+    fake_procs = [
+        SimpleNamespace(
+            pid=101,
+            name=lambda: "a",
+            username=lambda: "you",
+            cpu_percent=lambda interval=None: 20.0,
+            memory_percent=lambda: 1.0,
+            status=lambda: "running",
+            create_time=lambda: 0.0
+        ),
+        SimpleNamespace(
+            pid=102,
+            name=lambda: "b",
+            username=lambda: "other",
+            cpu_percent=lambda interval=None: 50.0,
+            memory_percent=lambda: 0.5,
+            status=lambda: "running",
+            create_time=lambda: 0.0
+        ),
+        SimpleNamespace(
+            pid=103,
+            name=lambda: "keepme",
+            username=lambda: "you",
+            cpu_percent=lambda interval=None: 80.0,
+            memory_percent=lambda: 80.0,
+            status=lambda: "running",
+            create_time=lambda: 0.0
+        ),
+    ]
+
+    monkeypatch.setattr("psutil.process_iter", lambda attrs=None: fake_procs)
+    monkeypatch.setattr("psutil.Process", lambda pid=None: SimpleNamespace(username=lambda: "you"))
+    cands = re.candidates()
+    assert any(c["pid"] == 101 for c in cands)
+    assert not any(c["pid"] == 102 for c in cands)
+    assert not any(c["pid"] == 103 for c in cands)
+./main.py
+\n-----\n
+#!/usr/bin/env python3
+"""
+procmon CLI: Monitor, Reclaim, Simulate, Interactive Dashboard
+"""
+
+import argparse
+import yaml
+import logging
+import os
+from pathlib import Path
+
+from procmon.monitor import ProcessMonitor
+from procmon.reclaimer import Reclaimer
+from procmon.notifier import Notifier
+from simulate import mem_cpu_eater
+from procmon.interactive import InteractiveDashboard
+
+DEFAULT_CONFIG = "config.yaml"
+
+# --------------------- Utility Functions ---------------------
+
+def load_config(path):
+    """Load YAML configuration."""
+    with open(path, "r") as f:
+        return yaml.safe_load(f)
+
+def setup_logging(log_file, level):
+    """Configure logging to file and console."""
+    Path(os.path.dirname(log_file) or ".").mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        filename=log_file,
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(message)s"
+    )
+    console = logging.StreamHandler()
+    console.setLevel(getattr(logging, level.upper(), logging.INFO))
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    console.setFormatter(formatter)
+    logging.getLogger().addHandler(console)
+
+# --------------------- Command Handlers ---------------------
+
+def cmd_monitor(args):
+    """Run resource monitor: alerts only."""
+    cfg = load_config(args.config)
+    setup_logging(cfg.get("log_file", "procmon.log"), cfg.get("log_level", "INFO"))
+    notifier = Notifier(cfg)
+    monitor = ProcessMonitor(cfg, notifier)
+    monitor.run_forever()
+
+def cmd_reclaim(args):
+    """Run reclaimer: auto remediate heavy processes."""
+    cfg = load_config(args.config)
+    setup_logging(cfg.get("log_file", "procmon.log"), cfg.get("log_level", "INFO"))
+    notifier = Notifier(cfg)
+    reclaimer = Reclaimer(cfg, notifier)
+    if args.once:
+        reclaimer.run_once(dry_run=args.dry_run)
+    else:
+        reclaimer.run_forever(dry_run=args.dry_run)
+
+def cmd_simulate(args):
+    """Spawn memory/CPU load for demo/testing."""
+    mem_cpu_eater(mem_mb=args.mem, cpu_workers=args.cpu_workers, duration=args.duration)
+
+def cmd_interactive(args):
+    """Run interactive CLI dashboard."""
+    cfg = load_config(args.config)
+    setup_logging(cfg.get("log_file", "procmon.log"), cfg.get("log_level", "INFO"))
+    notifier = Notifier(cfg)
+    dashboard = InteractiveDashboard(cfg, notifier)
+    dashboard.run()
+
+# --------------------- Main CLI ---------------------
+
+def main():
+    parser = argparse.ArgumentParser(prog="procmon")
+    parser.add_argument("--config", "-c", default=DEFAULT_CONFIG)
+    sub = parser.add_subparsers(dest="cmd")
+
+    # Monitor
+    p_mon = sub.add_parser("monitor", help="Run the monitor (alerts only).")
+    p_mon.set_defaults(func=cmd_monitor)
+
+    # Reclaim
+    p_rec = sub.add_parser("reclaim", help="Run the reclaimer (auto remediate).")
+    p_rec.add_argument("--once", action="store_true", help="Run a single scan and exit")
+    p_rec.add_argument("--dry-run", action="store_true", help="Don't actually kill anything")
+    p_rec.set_defaults(func=cmd_reclaim)
+
+    # Simulate
+    p_sim = sub.add_parser("simulate", help="Spawn memory/CPU load for demo.")
+    p_sim.add_argument("--mem", type=int, default=200, help="MB per worker to allocate")
+    p_sim.add_argument("--cpu-workers", type=int, default=0, help="CPU busy workers")
+    p_sim.add_argument("--duration", type=int, default=60, help="Duration seconds")
+    p_sim.set_defaults(func=cmd_simulate)
+
+    # Interactive Dashboard
+    p_int = sub.add_parser("interactive", help="Run interactive CLI dashboard.")
+    p_int.set_defaults(func=cmd_interactive)
+
+    args = parser.parse_args()
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return
+    args.func(args)
+
+if __name__ == "__main__":
+    main()
